@@ -37,6 +37,9 @@ SELECT_JS = """
 class BrowserSender:
     """تسجيل الدخول مرة واحدة وإرسال رابط واحد عبر نموذج الموقع."""
 
+    _shared_pw = None
+    _open_sessions = 0
+
     def __init__(self, username, password):
         self.username = username
         self.password = password
@@ -46,7 +49,10 @@ class BrowserSender:
         self.logged_in = False
 
     def __enter__(self):
-        self.pw = sync_playwright().start()
+        if BrowserSender._shared_pw is None:
+            BrowserSender._shared_pw = sync_playwright().start()
+        BrowserSender._open_sessions += 1
+        self.pw = BrowserSender._shared_pw
         self.browser = self.pw.chromium.launch(
             headless=True, args=["--no-sandbox"]
         )
@@ -63,7 +69,11 @@ class BrowserSender:
                 self.browser.close()
         finally:
             if self.pw:
-                self.pw.stop()
+                self.pw = None
+                BrowserSender._open_sessions -= 1
+                if BrowserSender._open_sessions == 0:
+                    BrowserSender._shared_pw.stop()
+                    BrowserSender._shared_pw = None
 
     def _first_visible(self, *locators):
         for locator in locators:

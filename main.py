@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import sys
@@ -6,7 +7,7 @@ import time
 
 import requests
 
-from account_rotation import select_rotating_account
+from account_rotation import load_accounts
 from browser_sender import BrowserSender
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -16,6 +17,9 @@ LINKS_PATH = os.path.join(STATE_DIR, "telegram_links.txt")
 PROCESSED_PATH = os.path.join(STATE_DIR, "processed_links.txt")
 TARGET_CHANNEL = "hasadalyoum"
 START_AFTER_POST_ID = 26732
+SCHEDULE_PATH = os.path.join(STATE_DIR, "schedule.json")
+MAX_LINKS_PER_RUN = 6  # 6 links x 3 accounts = 18 requests
+MAX_AGE = 3 * 60 * 60  # older news is dropped from the queue
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
@@ -135,28 +139,94 @@ def run_browser_send(sender, links):
     return 1 if failures else 0
 
 
+def load_schedule():
+    if not os.path.exists(SCHEDULE_PATH):
+        return {}
+    with open(SCHEDULE_PATH, "r", encoding="utf-8") as file:
+        return json.load(file)
+
+
+def save_schedule(schedule):
+    write_lines(SCHEDULE_PATH, [json.dumps(schedule, indent=1)])
+
+
 def main():
+    result = 0
+    schedule = load_schedule()
     try:
-        links = pull_once()
+        for link in pull_once():
+            schedule.setdefault(link, {"done": 0, "added": int(time.time())})
     except Exception as error:
+        # Queued links still run when Telegram is unreachable.
         log(f"❌ تعذر سحب الروابط الجديدة ({type(error).__name__}: {error})")
-        return 1
+        result = 1
 
-    if not links:
-        return 0
+    now = time.time()
+    expired = [link for link, item in schedule.items() if now - item.setdefault("added", int(now)) > MAX_AGE]
+    for link in expired:
+        del schedule[link]
+    if expired:
+        log(f"🗑️ أُسقط من الطابور {len(expired)} روابط قديمة.")
+    save_schedule(schedule)
+
+    batch = sorted(schedule, key=post_id, reverse=True)[:MAX_LINKS_PER_RUN]
+    if not batch:
+        log("💤 لا توجد روابط للتنفيذ.")
+        return result
 
     try:
-        account_number, username, password = select_rotating_account(os.environ, STATE_DIR)
-    except (OSError, ValueError) as error:
-        log(f"❌ تعذر اختيار الحساب؛ تحقق من الأسرار وحالة account_rotation.json: {error}")
+        accounts = load_accounts(os.environ)
+    except ValueError as error:
+        log(f"❌ تحقق من أسرار الحسابات: {error}")
         return 1
 
-    log(
-        f"🚀 تشغيل حصاد | القناة: @{TARGET_CHANNEL} | "
-        f"الحساب رقم {account_number} من 3 | {len(links)} روابط جديدة"
-    )
-    with BrowserSender(username, password) as sender:
-        return run_browser_send(sender, links)
+    senders = {}  # account number -> open session
+    stopped = set()
+    try:
+        # One link goes through accounts 1, 2, 3 before the next link starts.
+        for link in batch:
+            item = schedule[link]
+            used = item.setdefault("accounts", list(range(1, item["done"] + 1)))
+            for number, username, password in accounts:
+                if number in used or number in stopped:
+                    continue
+                if number not in senders:
+                    try:
+                        session = BrowserSender(username, password)
+                        senders[number] = (session, session.__enter__())
+                    except Exception as error:
+                        log(f"⚠️ تعذر تشغيل الحساب رقم {number} ({type(error).__name__}: {error})")
+                        stopped.add(number)
+                        result = 1
+                        continue
+                # Recorded before sending: a request is never paid for twice.
+                used.append(number)
+                item["done"] = len(used)
+                if len(used) >= len(accounts):
+                    del schedule[link]
+                save_schedule(schedule)
+                log(f"معالجة {link} | الحساب رقم {number}")
+                try:
+                    status = senders[number][1](link)
+                except Exception as error:
+                    log(f"⚠️ تعذر تنفيذ الرابط ({type(error).__name__}: {error})")
+                    status = "fail"
+                if status == "ok":
+                    log("✅ نجح الرابط.")
+                    continue
+                result = 1
+                if status == "fatal":
+                    log(f"⏹️ توقف الحساب رقم {number}: تحقق من بيانات الدخول أو الرصيد.")
+                    stopped.add(number)
+                else:
+                    log("⚠️ لم ينجح الطلب عبر الموقع.")
+    finally:
+        for session, _ in senders.values():
+            try:
+                session.__exit__(None, None, None)
+            except Exception as error:
+                log(f"⚠️ تعذر إغلاق المتصفح ({type(error).__name__})")
+    return result
 
 
 if __name__ == "__main__":

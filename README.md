@@ -8,7 +8,7 @@
 - الحساب 2: `SITE_USERNAME_2` و`SITE_PASSWORD_2`
 - الحساب 3: `SITE_USERNAME_3` و`SITE_PASSWORD_3`
 
-يمكن تشغيل workflow يدويًا من Actions > Hasad Views > Run workflow. إعادة محاولة رابط يدويًا متاحة من workflow مستقل، ولا تدخل ضمن التشغيل المجدول.
+يمكن تشغيل workflow الأساسي يدويًا من Actions > Hasad Views > Run workflow. إعادة محاولة رابط يدويًا متاحة من workflow مستقل، ولا تدخل ضمن التشغيل المجدول. لا توجد جدولة داخل GitHub Actions؛ التشغيل الدوري يتم من Supabase.
 
 ## آلية التشغيل
 - يستدعي Supabase workflow الرئيسي في GitHub Actions كل 30 دقيقة.
